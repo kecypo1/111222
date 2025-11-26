@@ -1,0 +1,21 @@
+{
+  "no_target_command": [
+    "F1"
+  ],
+  "dead_target_command": [
+    "F1"
+  ],
+  "alive_target_command": [
+    "R"
+  ],
+  "cooldown_sec": 0.5,
+  "spoil_enabled": false,
+  "spoil_key": "F2",
+  "sweep_key": "",
+  "far_target_command": [
+    "F1"
+  ],
+  "hp_stable_threshold_sec": 3.0,
+  "hp_change_epsilon": 1.0,
+  "far_transient": true
+}
