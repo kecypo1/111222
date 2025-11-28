@@ -1,437 +1,361 @@
+# Simplified replacement GUI integrating TargetSystem for target detection,
+# HP display and simple Event Controller actions.
+#
+# NOTE: This file is intended to be a drop-in replacement. It expects that
+# - the package src.target_detection exists (see Projectx/src/target_detection/)
+# - screen_capture.get_screenshot() exists and returns a BGR numpy image
+# - arduino_controller.ArduinoController class exists (used to send actions)
+# - area_selector.select_area() optionally exists for selecting search region
+#
+# If some helpers are missing in your original project, adjust imports accordingly.
+
 import threading
+import time
 import tkinter as tk
 from tkinter import ttk, messagebox
-from PIL import Image, ImageTk
 import cv2
 import numpy as np
-import pyautogui
+import json
 import os
-import time
+import logging
 
-# central config for controller settings
-import config
+logger = logging.getLogger(__name__)
+logging.basicConfig(level=logging.INFO)
 
-from arduino_controller import ArduinoController
-from arduino_auto import auto_detect_all_ports
-from hp_analyzer import HpAnalyzerThread
-from area_selector import AreaSelector
-from events import HpActionController
-from events_controller_window import EventsControllerWindow
-from chat_handler import ChatHandlerWindow
-from mob_searcher import MobSearcher
+# Imports from your project
+try:
+    from src.target_detection.integration import TargetSystemSingleton
+except Exception:
+    TargetSystemSingleton = None
+    logger.warning(
+        "Target detection integration not found. Install target_detection package first."
+    )
 
+try:
+    from src import screen_capture
+except Exception:
+    screen_capture = None
+    logger.warning("screen_capture module not found in src.")
 
-class HpDebugWindow(tk.Toplevel):
-    """
-    Окно для отладки HP анализа — отображает текущий кадр с выделением области.
-    """
+try:
+    from src import area_selector
+except Exception:
+    area_selector = None
 
-    def __init__(self, master):
-        super().__init__(master)
-        self.title("Отладка HP Анализатора")
-        self.canvas = tk.Canvas(self, width=640, height=480, bg="black")
-        self.canvas.pack(padx=10, pady=10)
-        self.photo_image = None
-        self.img_on_canvas = None
-        # ... внутри __init__ после других self.*_btn.pack()
+try:
+    from src.arduino_controller import ArduinoController
+except Exception:
+    ArduinoController = None
+    logger.warning("arduino_controller.ArduinoController not found in src.")
 
-    def update_image(self, cv_img):
-        # Конвертируем BGR OpenCV изображение в RGB и отображаем в Tkinter Canvas
-        cv_img_rgb = cv2.cvtColor(cv_img, cv2.COLOR_BGR2RGB)
-        pil_img = Image.fromarray(cv_img_rgb)
-        self.photo_image = ImageTk.PhotoImage(image=pil_img)
-        if self.img_on_canvas is None:
-            self.img_on_canvas = self.canvas.create_image(
-                0, 0, anchor=tk.NW, image=self.photo_image
-            )
-        else:
-            self.canvas.itemconfig(self.img_on_canvas, image=self.photo_image)
-        self.update_idletasks()
+# Simple Event Controller actions configuration (fallback)
+DEFAULT_EVENTS_CFG = {
+    "on_alive": {"action_type": "keyboard", "value": "1"},
+    "on_dead": {"action_type": "keyboard", "value": "2"},
+    "on_player": {"action_type": "keyboard", "value": "3"},
+}
+CFG_PATH = os.path.join(os.path.dirname(__file__), "events_settings.json")
 
 
-class Interface(tk.Tk):
-    """
-    Основной класс GUI приложения.
-    """
+def load_events_cfg():
+    try:
+        if os.path.exists(CFG_PATH):
+            with open(CFG_PATH, "r", encoding="utf-8") as f:
+                return json.load(f)
+    except Exception:
+        pass
+    return DEFAULT_EVENTS_CFG.copy()
 
-    def __init__(self, arduino_ports, key_names, on_select_area, on_arduino_found):
+
+def save_events_cfg(cfg):
+    try:
+        with open(CFG_PATH, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=2)
+    except Exception as e:
+        logger.exception("Failed to save events settings: %s", e)
+
+
+class MainGUI(tk.Tk):
+    def __init__(self):
         super().__init__()
-        self.title("projectx")
+        self.title("ProjectX - Target Monitor")
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
 
-        self.minsize(400, 400)
-        self.resizable(True, True)
-        self.chat_handler_window = None  # ссылка на окно, чтобы не открывать повторно
-        self.open_chat_handler_btn = tk.Button(
-            self, text="Открыть обработчик чата", command=self.open_chat_handler_window
+        # state
+        self.running = False
+        self.thread = None
+        self.search_region = None  # (x,y,w,h) or None
+        self.detector_name = None
+        self.events_cfg = load_events_cfg()
+        self.arduino = ArduinoController() if ArduinoController else None
+
+        # UI
+        self._build_ui()
+
+    def _build_ui(self):
+        frm = ttk.Frame(self)
+        frm.pack(fill="both", expand=True, padx=8, pady=8)
+
+        # Top controls
+        ctrl_row = ttk.Frame(frm)
+        ctrl_row.pack(fill="x", pady=4)
+        self.btn_start = ttk.Button(ctrl_row, text="Start", command=self.start)
+        self.btn_start.pack(side="left")
+        self.btn_stop = ttk.Button(
+            ctrl_row, text="Stop", command=self.stop, state="disabled"
         )
-        self.open_chat_handler_btn.pack(pady=10)
+        self.btn_stop.pack(side="left", padx=6)
 
-        # Mob searcher init (path may need adjustment)
-        try:
-            self.mob_searcher = MobSearcher(template_path=r"E:/Projectx/src/cross.jpg")
-        except Exception as e:
-            # Fallback: instantiate without template if not found to avoid crash in UI
-            print(f"[GUI] MobSearcher init error: {e}")
-            self.mob_searcher = None
-
-        # Кнопка запуска поиска мобов
-        self.mob_search_btn = tk.Button(
-            self, text="Поиск мобов", command=self.start_mob_search
+        self.btn_select_area = ttk.Button(
+            ctrl_row, text="Select area", command=self.select_area
         )
-        self.mob_search_btn.pack(pady=10)
+        self.btn_select_area.pack(side="left", padx=6)
 
-        # Колбэки
-        self.on_select_area = on_select_area
-        self.on_arduino_found = on_arduino_found
-
-        # Списки и переменные
-        self.arduino_ports = arduino_ports.copy()
-        self.key_names = key_names
-        self.selected_area = None
-        self.hp_analyzer_thread = None
-        self.hp_debug_window = None
-        self.arduino = None  # Экземпляр ArduinoController
-
-        # Метка статуса
-        self.status_label = tk.Label(self, text="Статус: Инициализация...")
-        self.status_label.pack(pady=5)
-
-        # Кнопка открытия окна контроллера событий
-        self.events_window = None
-        self.open_events_btn = tk.Button(
-            self,
-            text="Открыть окно контроллера событий",
-            command=self.open_events_controller_window,
-        )
-        self.open_events_btn.pack(pady=10)
-
-        # Выбор порта Arduino
-        tk.Label(self, text="Выберите порт Arduino:").pack()
-        self.port_var = tk.StringVar()
-        self.port_combo = ttk.Combobox(
-            self,
-            values=self.arduino_ports,
-            textvariable=self.port_var,
+        self.detector_var = tk.StringVar(value=self._get_active_detector())
+        self.detector_select = ttk.Combobox(
+            ctrl_row,
+            textvariable=self.detector_var,
+            values=self._list_detectors(),
             state="readonly",
+            width=12,
         )
-        if self.arduino_ports:
-            self.port_combo.current(0)
-        self.port_combo.pack(pady=5)
-        self.port_combo.bind("<<ComboboxSelected>>", self.on_port_selected)
+        self.detector_select.pack(side="right")
+        ttk.Label(ctrl_row, text="Detector:").pack(side="right", padx=(0, 4))
 
-        # Выбор клавиши для отправки
-        tk.Label(self, text="Выберите клавишу:").pack()
-        self.key_var = tk.StringVar()
-        self.key_combo = ttk.Combobox(
-            self, values=self.key_names, textvariable=self.key_var, state="readonly"
+        # Info labels
+        info_row = ttk.Frame(frm)
+        info_row.pack(fill="x", pady=6)
+        ttk.Label(info_row, text="Target:").grid(row=0, column=0, sticky="w")
+        self.lbl_name = ttk.Label(info_row, text="—")
+        self.lbl_name.grid(row=0, column=1, sticky="w", padx=6)
+
+        ttk.Label(info_row, text="HP:").grid(row=1, column=0, sticky="w")
+        self.lbl_hp = ttk.Label(info_row, text="—")
+        self.lbl_hp.grid(row=1, column=1, sticky="w", padx=6)
+
+        ttk.Label(info_row, text="Player:").grid(row=2, column=0, sticky="w")
+        self.lbl_player = ttk.Label(info_row, text="—")
+        self.lbl_player.grid(row=2, column=1, sticky="w", padx=6)
+
+        ttk.Label(info_row, text="Method:").grid(row=3, column=0, sticky="w")
+        self.lbl_method = ttk.Label(info_row, text="—")
+        self.lbl_method.grid(row=3, column=1, sticky="w", padx=6)
+
+        # Events config button
+        btn_row = ttk.Frame(frm)
+        btn_row.pack(fill="x", pady=6)
+        self.btn_events = ttk.Button(
+            btn_row, text="Events Settings", command=self.open_events_settings
         )
-        if self.key_names:
-            self.key_combo.current(0)
-        self.key_combo.pack(pady=5)
+        self.btn_events.pack(side="left")
 
-        # Кнопка отправки команды вручную
-        self.send_btn = tk.Button(
-            self, text="Отправить команду", command=self.send_command
-        )
-        self.send_btn.pack(pady=10)
-
-        # Кнопка выбора области экрана
-        self.area_btn = tk.Button(
-            self, text="Выбрать область экрана", command=self.start_select_area
-        )
-        self.area_btn.pack(pady=10)
-
-        # Кнопки запуска и остановки HP анализа
-        self.hp_start_btn = tk.Button(
-            self, text="Запустить анализ HP", command=self.start_hp_analysis
-        )
-        self.hp_start_btn.pack(pady=10)
-
-        self.hp_stop_btn = tk.Button(
-            self,
-            text="Остановить анализ HP",
-            command=self.stop_hp_analysis,
-            state=tk.DISABLED,
-        )
-        self.hp_stop_btn.pack(pady=5)
-
-        # Инициализация контроллера событий HpActionController с настройками из config
+    def _get_active_detector(self):
         try:
-            cfg = config.load_config()
-        except Exception as e:
-            print(f"[GUI] Error loading config: {e}")
-            cfg = {}
+            if TargetSystemSingleton:
+                return TargetSystemSingleton.get_active_detector_name()
+        except Exception:
+            pass
+        return "yolo"
 
-        self.hp_action_controller = HpActionController(
-            send_command_callback=self.send_key_to_arduino,
-            spoil_key=cfg.get("spoil_key", "F2"),
-            no_target_command=cfg.get("no_target_command", []),
-            dead_target_command=cfg.get("dead_target_command", []),
-            alive_target_command=cfg.get("alive_target_command", []),
-            far_target_command=cfg.get("far_target_command", []),
-            spoil_enabled=cfg.get("spoil_enabled", True),
-            cooldown_sec=cfg.get("cooldown_sec", 0.5),
-            hp_stable_threshold_sec=cfg.get("hp_stable_threshold_sec", 2.0),
-            hp_change_epsilon=cfg.get("hp_change_epsilon", 0.01),
-            far_transient=cfg.get("far_transient", True),
-        )
+    def _list_detectors(self):
+        try:
+            if TargetSystemSingleton:
+                # attempt to introspect registry (fallback simple list)
+                reg = TargetSystemSingleton.registry
+                return reg.list_detectors()
+        except Exception:
+            pass
+        return ["yolo", "scryde", "pixel_ratio"]
 
-        # Запуск автоопределения Arduino портов
-        self.start_auto_detect()
-
-        # Обработка закрытия окна
-        self.protocol("WM_DELETE_WINDOW", self.on_closing)
-
-    def start_mob_search(self):
-        if self.selected_area is None:
-            messagebox.showwarning("Ошибка", "Сначала выберите область экрана")
-            return
-
-        # Определяем области для исключения (пример, подкорректируй под свою разметку)
-        x, y, w, h = self.selected_area
-        exclude_rects = [
-            (w // 2 - 100, h // 2 - 50, 200, 100),  # центр - ник персонажа
-            (0, h // 2, w // 4, h // 2),  # левый нижний - чат
-        ]
-
-        # Запуск поиска в отдельном потоке, чтобы не блокировать GUI
-        threading.Thread(
-            target=self.mob_search_thread, args=(x, y, w, h, exclude_rects), daemon=True
-        ).start()
-
-    def mob_search_thread(self, x, y, w, h, exclude_rects):
-        if not self.mob_searcher:
-            self.after(
-                0,
-                lambda: messagebox.showinfo(
-                    "Результат", "MobSearcher не инициализирован"
-                ),
-            )
-            return
-
-        monitor_region = {"top": y, "left": x, "width": w, "height": h}
-        targets = self.mob_searcher.search(
-            monitor_region, exclude_rects, arduino_controller=self.arduino
-        )
-
-        if targets:
-            self.after(
-                0,
-                lambda: messagebox.showinfo(
-                    "Результат", f"Найдено целей: {len(targets)}"
-                ),
-            )
+    def select_area(self):
+        if area_selector and hasattr(area_selector, "select_area"):
+            sel = area_selector.select_area()
+            if sel:
+                self.search_region = sel  # expect tuple (x,y,w,h)
+                messagebox.showinfo("Area selected", f"Region: {self.search_region}")
         else:
-            self.after(0, lambda: messagebox.showinfo("Результат", "Целей не найдено"))
-
-    def open_events_controller_window(self):
-        if self.events_window is None or not self.events_window.winfo_exists():
-            self.events_window = EventsControllerWindow(self, self.hp_action_controller)
-        else:
-            self.events_window.lift()
-            self.events_window.focus_set()
-
-    def open_chat_handler_window(self):
-        self.chat_handler_window = ChatHandlerWindow(
-            self, hp_action_controller=self.hp_action_controller
-        )
-
-        if (
-            self.chat_handler_window is None
-            or not self.chat_handler_window.winfo_exists()
-        ):
-            self.chat_handler_window = ChatHandlerWindow(self)
-        else:
-            self.chat_handler_window.lift()
-            self.chat_handler_window.focus_set()
-
-    def start_auto_detect(self):
-        """
-        Запуск автоопределения Arduino портов в отдельном потоке.
-        """
-
-        def detect():
-            self.after(
-                0, lambda: self.status_label.config(text="Статус: Поиск Arduino...")
+            messagebox.showwarning(
+                "Not available", "Area selection not available (area_selector missing)."
             )
 
-            def on_port_found(port):
-                self.after(0, lambda: self.handle_arduino_found(port))
-
-            auto_detect_all_ports(on_port_found)
-            self.after(
-                0, lambda: self.status_label.config(text="Статус: Поиск завершён")
-            )
-
-        threading.Thread(target=detect, daemon=True).start()
-
-    def handle_arduino_found(self, port):
-        """
-        Обработка найденного Arduino порта:
-        добавление в список, установка выбранного порта и создание ArduinoController.
-        """
-        if port not in self.arduino_ports:
-            self.arduino_ports.append(port)
-            self.port_combo["values"] = self.arduino_ports
-        self.port_var.set(port)
-        if self.arduino:
-            self.arduino.close()
-        self.arduino = ArduinoController(port)
-        self.status_label.config(text=f"Arduino найден на порту: {port}")
-        if self.on_arduino_found:
-            self.on_arduino_found(port)
-
-    def on_port_selected(self, event=None):
-        """
-        Обработка выбора порта вручную пользователем.
-        """
-        port = self.port_var.get()
-        if self.arduino:
-            self.arduino.close()
-        if port:
-            self.arduino = ArduinoController(port)
-            print(f"[GUI] ArduinoController создан для порта {port}")
-
-    def send_key_to_arduino(self, key_name):
-        """
-        Отправка команды на Arduino через ArduinoController.
-        """
-        if self.arduino:
-            self.arduino.send_key_by_name(key_name)
-        else:
-            print("Arduino не подключен!")
-
-    def send_command(self):
-        """
-        Отправка выбранной вручную команды на Arduino.
-        """
-        key = self.key_var.get()
-        if self.arduino and key:
-            self.arduino.send_key_by_name(key)
-        else:
-            messagebox.showwarning("Ошибка", "Выберите порт и клавишу")
-
-    def start_select_area(self):
-        """
-        Запуск выбора области экрана.
-        """
-        AreaSelector(self, self.handle_area_selected)
-
-    def handle_area_selected(self, selected_area):
-        """
-        Обработка выбранной области экрана.
-        """
-        self.selected_area = selected_area
-        self.status_label.config(text=f"Выбрана область: {self.selected_area}")
-        if self.hp_analyzer_thread and self.hp_analyzer_thread.is_alive():
-            self.stop_hp_analysis()
-        if self.on_select_area:
-            self.on_select_area(selected_area)
-
-    def start_hp_analysis(self):
-        """
-        Запуск анализа HP.
-        """
-        if self.selected_area is None:
-            messagebox.showwarning("Ошибка", "Сначала выберите область экрана")
+    def start(self):
+        if not TargetSystemSingleton:
+            messagebox.showerror("Not ready", "Target detection module not loaded.")
             return
-        if self.hp_analyzer_thread and self.hp_analyzer_thread.is_alive():
-            messagebox.showinfo("Информация", "Анализ уже запущен")
+        self.running = True
+        self.btn_start.config(state="disabled")
+        self.btn_stop.config(state="normal")
+        # choose detector
+        chosen = self.detector_var.get()
+        try:
+            TargetSystemSingleton.set_active_detector(chosen)
+        except Exception:
+            pass
+        # start loop
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.running = False
+        self.btn_start.config(state="normal")
+        self.btn_stop.config(state="disabled")
+
+    def _update_ui_from_info(self, info):
+        if not info or not info.found:
+            self.lbl_name.config(text="—")
+            self.lbl_hp.config(text="—")
+            self.lbl_player.config(text="—")
+            self.lbl_method.config(text="—")
             return
-        if self.hp_debug_window is None or not self.hp_debug_window.winfo_exists():
-            self.hp_debug_window = HpDebugWindow(self)
-        self.hp_analyzer_thread = HpAnalyzerThread(
-            self.selected_area,
-            self.hp_analysis_callback,
-            debug_window=self.hp_debug_window,
-            interval=0.2,
+        name = info.name or "—"
+        hp = f"{info.hp_percent:.2f}%" if (info.hp_percent is not None) else "N/A"
+        is_player = (
+            "Yes" if info.is_player else "No" if info.is_player is not None else "?"
         )
-        self.hp_analyzer_thread.start()
-        self.status_label.config(text="Анализ HP запущен")
-        self.hp_start_btn.config(state=tk.DISABLED)
-        self.hp_stop_btn.config(state=tk.NORMAL)
+        method = info.method or "—"
+        self.lbl_name.config(text=name)
+        self.lbl_hp.config(text=hp)
+        self.lbl_player.config(text=is_player)
+        self.lbl_method.config(text=method)
 
-    def stop_hp_analysis(self):
-        """
-        Остановка анализа HP.
-        """
-        if self.hp_analyzer_thread:
-            self.hp_analyzer_thread.stop()
-            self.hp_analyzer_thread.join()
-            self.hp_analyzer_thread = None
-            self.status_label.config(text="Анализ HP остановлен")
-            self.hp_start_btn.config(state=tk.NORMAL)
-            self.hp_stop_btn.config(state=tk.DISABLED)
+    def _handle_events(self, info):
+        # Simple mapping: if player -> on_player, elif hp>0 -> on_alive, elif hp==0 -> on_dead
+        if not info or not info.found:
+            return
+        try:
+            cfg = self.events_cfg
+            action = None
+            if info.is_player:
+                action = cfg.get("on_player")
+            elif info.hp_percent is not None:
+                if info.hp_percent > 0:
+                    action = cfg.get("on_alive")
+                elif info.hp_percent == 0:
+                    action = cfg.get("on_dead")
+            if action:
+                # execute action via ArduinoController if available
+                if self.arduino:
+                    # action structure: {"action_type":"keyboard"|"mouse"|"custom", "value": "..."}
+                    a_type = action.get("action_type")
+                    val = action.get("value")
+                    if a_type == "keyboard":
+                        self.arduino.send_key(val)
+                    elif a_type == "mouse":
+                        # val could be dict like {"x":..,"y":..,"button":"left"}
+                        if isinstance(val, dict):
+                            self.arduino.send_mouse(
+                                val.get("x"), val.get("y"), val.get("button", "left")
+                            )
+                    elif a_type == "custom":
+                        # leave for future: custom script
+                        pass
+                else:
+                    logger.info(
+                        "Action triggered: %s (ArduinoController missing)", action
+                    )
+        except Exception:
+            logger.exception("Error handling events")
 
-    def hp_analysis_callback(self, status, hp_percent):
-        def update():
-            self.status_label.config(text=f"{status} | HP: {hp_percent:.2f}%")
+    def _loop(self):
+        logger.info("Starting capture loop")
+        while self.running:
+            try:
+                # acquire frame
+                frame = None
+                if screen_capture and hasattr(screen_capture, "get_screenshot"):
+                    frame = screen_capture.get_screenshot()
+                else:
+                    # fallback: no screenshot functionality available
+                    logger.warning("No screen capture function available; sleeping...")
+                    time.sleep(0.5)
+                    continue
 
-            previous_status = getattr(self, "_previous_status", None)
-            new_target = False
+                # perform detection
+                info = None
+                try:
+                    info = TargetSystemSingleton.detect(
+                        frame, search_region=self.search_region
+                    )
+                except Exception:
+                    logger.exception("TargetSystem detect failed")
+                    info = None
 
-            # Новая цель — когда статус меняется с "Цели нет" на "Цель жива"
-            if previous_status == "Цели нет" and status == "Цель жива":
-                new_target = True
+                # update UI (must be in main thread)
+                self.after(0, self._update_ui_from_info, info)
+                # handle actions (in background thread is ok)
+                self._handle_events(info)
 
-            # Также можно считать новой целью появление живой цели после смерти предыдущей
-            if previous_status == "Цель мертва" and status == "Цель жива":
-                new_target = True
+                time.sleep(0.1)  # ~10 FPS
+            except Exception:
+                logger.exception("Loop error")
+                time.sleep(0.5)
+        logger.info("Capture loop ended")
 
-            self._previous_status = status
+    def open_events_settings(self):
+        EventsSettingsWindow(self, self.events_cfg, on_save=self._events_saved)
 
-            # Преобразуем статус для HpActionController
-            state_map = {
-                "Цели нет": "no_target",
-                "Цель мертва": "dead_target",
-                "Цель жива": "alive_target",
-            }
-            state = state_map.get(status, "no_target")
+    def _events_saved(self, cfg):
+        self.events_cfg = cfg
+        save_events_cfg(cfg)
 
-            self.hp_action_controller.update(state, hp_percent)
+    def on_close(self):
+        self.stop()
+        self.destroy()
 
-            if new_target and getattr(self, "spoil_manager", None):
-                self.spoil_manager.on_new_target()
-                self.spoil_manager.try_spoil()
 
-        self.after(0, update)
+class EventsSettingsWindow(tk.Toplevel):
+    def __init__(self, parent, cfg, on_save=None):
+        super().__init__(parent)
+        self.title("Events Settings")
+        self.cfg = cfg.copy()
+        self.on_save = on_save
+        self._build_ui()
 
-    def on_closing(self):
-        """
-        Обработка закрытия окна — корректное завершение потоков и закрытие порта.
-        """
-        self.stop_hp_analysis()
-        if self.arduino:
-            self.arduino.close()
-        self.hp_action_controller.stop()
+    def _build_ui(self):
+        frm = ttk.Frame(self)
+        frm.pack(fill="both", expand=True, padx=8, pady=8)
+
+        ttk.Label(frm, text="On Alive:").grid(row=0, column=0, sticky="w")
+        self.alive_entry = ttk.Entry(frm, width=30)
+        self.alive_entry.grid(row=0, column=1, sticky="w")
+        self.alive_entry.insert(0, self.cfg.get("on_alive", {}).get("value", ""))
+
+        ttk.Label(frm, text="On Dead:").grid(row=1, column=0, sticky="w")
+        self.dead_entry = ttk.Entry(frm, width=30)
+        self.dead_entry.grid(row=1, column=1, sticky="w")
+        self.dead_entry.insert(0, self.cfg.get("on_dead", {}).get("value", ""))
+
+        ttk.Label(frm, text="On Player:").grid(row=2, column=0, sticky="w")
+        self.player_entry = ttk.Entry(frm, width=30)
+        self.player_entry.grid(row=2, column=1, sticky="w")
+        self.player_entry.insert(0, self.cfg.get("on_player", {}).get("value", ""))
+
+        btn_row = ttk.Frame(frm)
+        btn_row.grid(row=3, column=0, columnspan=2, pady=8)
+        ttk.Button(btn_row, text="Save", command=self._save).pack(side="left", padx=6)
+        ttk.Button(btn_row, text="Cancel", command=self.destroy).pack(
+            side="left", padx=6
+        )
+
+    def _save(self):
+        # Minimal: store keyboard keycodes as strings
+        self.cfg["on_alive"] = {
+            "action_type": "keyboard",
+            "value": self.alive_entry.get(),
+        }
+        self.cfg["on_dead"] = {
+            "action_type": "keyboard",
+            "value": self.dead_entry.get(),
+        }
+        self.cfg["on_player"] = {
+            "action_type": "keyboard",
+            "value": self.player_entry.get(),
+        }
+        if self.on_save:
+            self.on_save(self.cfg)
         self.destroy()
 
 
 if __name__ == "__main__":
-    arduino_ports = []
-    key_names = [
-        "1",
-        "PP",
-        "2",
-        "3",
-        "F1",
-        "F2",
-        "F3",
-        "F4",
-        "F5",
-        "F6",
-        "F7",
-        "F8",
-        "F9",
-        "F10",
-        "F11",
-        "F12",
-    ]
-
-    app = Interface(
-        arduino_ports=arduino_ports,
-        key_names=key_names,
-        on_select_area=lambda sel: print("Selected area:", sel),
-        on_arduino_found=lambda port: print(f"Arduino on {port}"),
-    )
+    app = MainGUI()
     app.mainloop()

@@ -12,8 +12,8 @@ DEFAULT_CONFIG = {
             "ocr_lang": "eng",
             "ocr_psm": 7,
             "hp_text_regex": r"(?:\d{1,3}\.\d{2})\s*%",
-            "player_color_full_hex": "#FFD700",  # example yellow (CP full)
-            "player_color_empty_hex": "#xxxxxx",  # set by user
+            "player_color_full_hex": "#FFD700",
+            "player_color_empty_hex": "#000000",
             "player_color_tol": 20,
         },
         "pixel_ratio": {
@@ -22,6 +22,10 @@ DEFAULT_CONFIG = {
             "hp_full_hex": "#FF0000",
             "hp_empty_hex": "#7A0000",
             "color_tol": 20,
+        },
+        "yolo": {
+            # optional adapter spec: "module:callable" (example "src.hp_analyzer:analyze_frame")
+            "adapter": ""
         },
     },
 }

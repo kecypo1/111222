@@ -6,7 +6,6 @@ from .pixel_ratio_detector import PixelRatioDetector
 from .registry import DetectorRegistry
 
 
-# helper to build registry with defaults
 def build_registry(config=None):
     reg = DetectorRegistry(config)
     reg.register(YoloDetector)

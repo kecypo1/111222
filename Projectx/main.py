@@ -2,7 +2,7 @@ import sys
 import os
 
 sys.path.append(os.path.join(os.path.dirname(__file__), "src"))
-from src.gui import Interface
+from src.gui import MainGUI
 
 
 def on_select_area(selected_area):
@@ -35,7 +35,7 @@ if __name__ == "__main__":
         "ML",
     ]
 
-    app = Interface(
+    app = MainGUI(
         arduino_ports=arduino_ports,
         key_names=key_names,
         on_select_area=on_select_area,

@@ -1,6 +1,6 @@
 # src/target_detection/registry.py
 from typing import Dict, Type, Optional
-from .base import BaseDetector, TargetInfo
+from .base import BaseDetector
 from ..config import Config
 
 
@@ -15,14 +15,20 @@ class DetectorRegistry:
     def list_detectors(self):
         return list(self._registry.keys())
 
-    def get(self, name: str) -> Optional[Type[BaseDetector]]:
+    def get(self, name: str):
         return self._registry.get(name)
+
+    def create(self, name: str):
+        cls = self.get(name)
+        if not cls:
+            raise KeyError(f"Detector {name} not registered")
+        cfg = self.config.get_detector_config(name)
+        return cls(cfg)
 
     def create_active(self):
         active = self.config.get("active_detector") or "yolo"
         cls = self.get(active)
         if not cls:
-            # fallback to any available (prefer yolo)
             cls = self.get("yolo") or next(iter(self._registry.values()))
         cfg = self.config.get_detector_config(active)
         return cls(cfg)

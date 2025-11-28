@@ -7,6 +7,8 @@ import os
 
 
 def _hex_to_bgr(hexstr: str):
+    if not hexstr:
+        return None
     hexstr = hexstr.lstrip("#")
     r = int(hexstr[0:2], 16)
     g = int(hexstr[2:4], 16)
@@ -60,7 +62,6 @@ class PixelRatioDetector(BaseDetector):
                 found=False, method=self.name, meta={"reason": "cross_not_found"}
             )
         cx, cy, tw, th = cross
-        # assume HP bar is located relative to cross: user should fine tune offsets; using heuristic here:
         bar_x = max(0, cx - int(tw * 1.5))
         bar_y = min(roi.shape[0] - 1, cy + th + 3)
         bar_w = min(roi.shape[1] - bar_x, int(tw * 4))
@@ -76,10 +77,8 @@ class PixelRatioDetector(BaseDetector):
             )
         b_full = _hex_to_bgr(self.hp_full_hex) if self.hp_full_hex else None
         b_empty = _hex_to_bgr(self.hp_empty_hex) if self.hp_empty_hex else None
-        # count pixels close to full and empty
         full_count = 0
         empty_count = 0
-        total = bar.shape[0] * bar.shape[1]
         for px in bar.reshape(-1, 3):
             pxt = tuple(int(c) for c in px)
             if b_full and _color_close(pxt, b_full, self.color_tol):
@@ -90,7 +89,6 @@ class PixelRatioDetector(BaseDetector):
         hp_percent = None
         if denom > 0:
             hp_percent = (full_count / denom) * 100.0
-        # name detection not implemented here — can add OCR similar to scryde if needed
         return TargetInfo(
             found=True,
             bbox=(x0 + cx, y0 + cy, tw, th),
@@ -98,5 +96,5 @@ class PixelRatioDetector(BaseDetector):
             name=None,
             is_player=None,
             method=self.name,
-            meta={"full": full_count, "empty": empty_count, "total_sampled": denom},
+            meta={"full": full_count, "empty": empty_count},
         )

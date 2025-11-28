@@ -11,24 +11,15 @@ class TargetInfo:
     hp_percent: Optional[float] = None  # 0.0 - 100.0 or None
     name: Optional[str] = None
     is_player: Optional[bool] = None
-    method: Optional[str] = None  # which detector produced this
-    meta: Optional[Dict[str, Any]] = (
-        None  # optional extra info (raw OCR text, confidences...)
-    )
+    method: Optional[str] = None
+    meta: Optional[Dict[str, Any]] = None
 
 
 class BaseDetector:
-    """
-    Abstract detector interface. All detectors must implement detect(frame, search_region=None).
-    - frame: full-screen BGR numpy array (as OpenCV uses)
-    - search_region: optional (x,y,w,h) to restrict search; if None use full frame
-    Returns TargetInfo
-    """
-
     name = "base"
 
     def __init__(self, config):
-        self.config = config
+        self.config = config or {}
 
     def detect(self, frame: np.ndarray, search_region=None) -> TargetInfo:
-        raise NotImplementedError("Detect must be implemented by subclasses")
+        raise NotImplementedError
